@@ -1,5 +1,5 @@
 #!/bin/bash
-# plex-vpu transcoder wrapper v8
+# plex-vpu transcoder wrapper v9
 # Lives in the plex-vpu folder (/config/plex-vpu in Docker); the stub installed as "Plex Transcoder" execs it.
 #
 # For plain software video transcodes (libx264 + scale/format only), it splits the job in two:
@@ -142,7 +142,7 @@ BUFSIZE="${BUFSIZE:-$((MAXK*2))k}"
 HDR=""
 JFPROBE="${JF%/*}/ffprobe"
 if [ -x "$JFPROBE" ] && [ -z "$PLEX_VPU_DRYRUN" ]; then
-  PROBE=$(LD_LIBRARY_PATH="$JFLIB" timeout 10 "$JFPROBE" -v error -select_streams "0:$VSTREAM" \
+  PROBE=$(LD_LIBRARY_PATH="$JFLIB" timeout 10 "$JFPROBE" -v error -select_streams "$VSTREAM" \
     -show_entries stream=color_transfer:stream_side_data=dv_profile,dv_bl_signal_compatibility_id \
     -of default=nw=1 "$INPUT" 2>/dev/null)
   case "$PROBE" in *smpte2084*|*arib-std-b67*) HDR=1 ;; esac
