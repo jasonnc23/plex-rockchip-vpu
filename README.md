@@ -165,10 +165,6 @@ The wrapper log rotates at 5 MB. Plex updates are covered: the stub is re-instal
 - A Plex update that changes its transcoder arguments makes the wrapper fall back to stock for what it doesn't recognise. Worst case, use the kill switch.
 - A kernel or firmware update that drops `/dev/mpp_service` or `/dev/rga` stops the container starting with those devices listed. Remove them from the compose to get stock Plex back.
 
-### Live TV through Threadfin or xTeVe
-
-If Live TV won't start in Plex at all (it spins, then says the session has ended), check this before blaming plex-vpu: stock Plex fails the same way. The cause is Threadfin's default FFmpeg buffer options: `-map 0:v` copies *every* quality variant of an HLS channel, so Plex gets several video tracks. In Threadfin go to Settings > FFmpeg options and change `-map 0:v` to `-map 0:v:0`. Real HDHomeRun tuners send a single video track and don't need this.
-
 ## Uninstall
 
 ```sh
