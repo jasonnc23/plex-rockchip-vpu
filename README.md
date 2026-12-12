@@ -23,10 +23,12 @@ Results on that box: 1080p H.264 → 720p and 4K HEVC → 1080p/720p at real tim
 
 For a plain software video transcode (Plex asks for `libx264` with only scale/format/tone-map filters):
 
-1. **Stage 1** (jellyfin-ffmpeg): VPU decode → RGA scale → `h264_rkmpp` encode at Plex's bitrate, keyframe grid and seek point. Every other stream is copied. Output is Matroska into a FIFO.
+1. **Stage 1** (jellyfin-ffmpeg): VPU decode → RGA scale → `h264_rkmpp` encode at Plex's bitrate, keyframe grid and seek point. Every other stream is copied. Output is Matroska into a FIFO (MPEG-TS for Live TV, see below).
 2. **Stage 2** (Plex's original transcoder): reads the FIFO with video set to `copy` and runs the rest of Plex's command exactly as asked.
 
 Passed to Plex's original transcoder untouched: burned-in subtitles, deinterlacing, crop/pad and other filters, audio-only jobs, thumbnails, intro/credit detection, Dolby Vision profile 5, and anything that fails to parse. If stage 1 dies at start-up, the job falls back to stock too.
+
+**Live TV** (Plex DVR with an HDHomeRun, or Threadfin/xTeVe emulating one) works the same way: stage 1 reads Plex's live session, carries only the streams Plex uses, and pipes MPEG-TS instead of Matroska.
 
 No binaries are shipped here. The installer copies jellyfin-ffmpeg out of the official `jellyfin/jellyfin` image on your machine.
 
@@ -149,6 +151,7 @@ The plex-vpu folder is `$PLEX_CONFIG/plex-vpu` for Docker installs and `/var/lib
 | Log every Plex transcoder call (debugging) | `touch <plex-vpu folder>/capture`, output in `<plex-vpu folder>/transcoder-capture.log` |
 | Update the wrapper | re-run the installer (Docker: with `SKIP_FFMPEG=1`), or overwrite `transcoder-wrapper.sh` (no restart) |
 | Refresh jellyfin-ffmpeg | Docker: re-run `install.sh`, then recreate the container. Native: update the apt package, or re-run `install-native.sh` |
+| Log stage 2's own errors (debugging) | `touch <plex-vpu folder>/debug`, errors go to `plex-vpu.log` |
 | Dry run (print both commands) | `PLEX_VPU_DRYRUN=1 transcoder-wrapper.sh <plex args>` |
 
 The wrapper log rotates at 5 MB. Plex updates are covered: the stub is re-installed every time the container (or, natively, the Plex service) starts.
@@ -161,6 +164,10 @@ The wrapper log rotates at 5 MB. Plex updates are covered: the stub is re-instal
 - Burned-in subtitles use Plex's software path.
 - A Plex update that changes its transcoder arguments makes the wrapper fall back to stock for what it doesn't recognise. Worst case, use the kill switch.
 - A kernel or firmware update that drops `/dev/mpp_service` or `/dev/rga` stops the container starting with those devices listed. Remove them from the compose to get stock Plex back.
+
+### Live TV through Threadfin or xTeVe
+
+If Live TV won't start in Plex at all (it spins, then says the session has ended), check this before blaming plex-vpu: stock Plex fails the same way. The cause is Threadfin's default FFmpeg buffer options: `-map 0:v` copies *every* quality variant of an HLS channel, so Plex gets several video tracks. In Threadfin go to Settings > FFmpeg options and change `-map 0:v` to `-map 0:v:0`. Real HDHomeRun tuners send a single video track and don't need this.
 
 ## Uninstall
 
