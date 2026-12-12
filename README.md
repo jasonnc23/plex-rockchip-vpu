@@ -17,7 +17,7 @@ Plex has no Rockchip hardware transcoding. This project puts a small shell wrapp
 
 Results on that box: 1080p H.264 → 720p and 4K HEVC → 1080p/720p at real time or faster, seeking works, two 4K transcodes at once. HDR10, HLG and Dolby Vision with an HDR10 base layer are tone-mapped to SDR.
 
-**Not tested:** RK3588/RK3568 boards, other NAS brands, non-BSP (mainline) kernels, other Plex images, running with a non-root `PUID`. Reports welcome.
+**Not tested:** RK3588/RK3568 boards, the native and official-image installs (checked only against a simulated Plex install), other NAS brands, non-BSP (mainline) kernels, other Plex images, running with a non-root `PUID`. Reports welcome.
 
 ## How it works
 
@@ -33,10 +33,13 @@ No binaries are shipped here. The installer copies jellyfin-ffmpeg out of the of
 ## Requirements
 
 - arm64 Rockchip host with the BSP kernel: `/dev/mpp_service`, `/dev/rga`, `/dev/dma_heap`, `/dev/dri` must exist
-- Docker, and Plex running as `linuxserver/plex` (the `/custom-cont-init.d` hook is a linuxserver feature)
+- Plex installed one of these ways:
+  - **`linuxserver/plex` container**: tested. Follow [Install (Docker)](#install-docker).
+  - **Official `plexinc/pms-docker` container**: same steps, one different mount (see step 4). Not yet tested on hardware.
+  - **Native Plex package** (`plexmediaserver` .deb under systemd, e.g. Armbian, Ubuntu or Debian on an RK3588 board): see [Install (native Plex)](#install-native-plex-no-docker). Not yet tested on hardware.
 - Plex Pass should not be needed for this: Plex's software transcoding is free, and the wrapper takes over those software transcodes rather than using Plex's hardware option. (Plex's own rules for remote streaming still apply.) Tested only on a server with Plex Pass so far.
 
-## Install
+## Install (Docker)
 
 ### 1. Get a root shell on the NAS
 
@@ -88,6 +91,12 @@ docker compose up -d --force-recreate
 docker logs plex 2>&1 | grep plex-vpu      # expect: [plex-vpu] stub installed
 ```
 
+**Official `plexinc/pms-docker` image:** it has no `/custom-cont-init.d` folder. Instead of the `custom-cont-init.d` volume line, mount the script into its start-up folder:
+
+```yaml
+      - "/path/to/plex/config/custom-cont-init.d/50-plex-vpu.sh:/etc/cont-init.d/50-plex-vpu.sh:ro"
+```
+
 On UGOS you can also paste the edited compose into Docker > Project in the web UI, if your version has an Edit button there.
 
 ### 5. Check it works
@@ -100,18 +109,47 @@ tail -f /path/to/plex/config/plex-vpu/plex-vpu.log
 
 A line starting `hw:` means the VPU took the job. `passthrough:` lines say why a job went to Plex's own transcoder.
 
+## Install (native Plex, no Docker)
+
+For Plex installed from Plex's `.deb` package and run by systemd (`plexmediaserver.service`), typical on RK3588 boards running Armbian or the vendor's Ubuntu/Debian image. You need the board vendor's (BSP) kernel: check that `ls /dev/mpp_service /dev/rga` finds both.
+
+You need jellyfin-ffmpeg one of two ways:
+- **Jellyfin's apt package** (`jellyfin-ffmpeg7` from repo.jellyfin.org, see [Jellyfin's Linux install docs](https://jellyfin.org/docs/general/installation/linux)). It installs to `/usr/lib/jellyfin-ffmpeg`, and the installer finds it there.
+- **Or Docker installed on the board**, and the installer copies it from the Jellyfin image to `/opt/jellyfin-ffmpeg`.
+
+Then:
+
+```sh
+cd /tmp
+curl -L https://github.com/jasonnc23/plex-rockchip-vpu/archive/refs/heads/main.tar.gz | tar xz
+cd plex-rockchip-vpu-main
+sudo ./install-native.sh
+```
+
+The installer:
+
+- checks the devices and that the ffmpeg it found has the `h264_rkmpp` encoder
+- puts the wrapper in `/var/lib/plex-vpu` and the stub installer in `/usr/local/lib/plex-vpu`
+- adds `/etc/systemd/system/plexmediaserver.service.d/plex-vpu.conf`, which re-applies the stub before every Plex start. Plex package updates restart the service, so they're covered automatically.
+- gives the Plex service the `video` and `render` groups, and adds a udev rule (`/etc/udev/rules.d/99-plex-vpu.rules`) only if Plex still can't open the VPU devices
+- restarts Plex
+
+Then play something at a low quality setting and check `/var/lib/plex-vpu/plex-vpu.log` for `hw:` lines.
+
 ## Day to day
+
+The plex-vpu folder is `$PLEX_CONFIG/plex-vpu` for Docker installs and `/var/lib/plex-vpu` for native ones.
 
 | What | How |
 |---|---|
-| Turn it off (all transcodes go stock) | `touch $PLEX_CONFIG/plex-vpu/disable` (no restart) |
-| Turn it back on | `rm $PLEX_CONFIG/plex-vpu/disable` |
-| Log every Plex transcoder call (debugging) | `touch $PLEX_CONFIG/plex-vpu/capture`, output in `$PLEX_CONFIG/transcoder-capture.log` |
-| Update the wrapper | re-run `install.sh` with `SKIP_FFMPEG=1`, or overwrite `transcoder-wrapper.sh` (no restart) |
-| Refresh jellyfin-ffmpeg | re-run `install.sh`, then recreate the container |
+| Turn it off (all transcodes go stock) | `touch <plex-vpu folder>/disable` (no restart) |
+| Turn it back on | `rm <plex-vpu folder>/disable` |
+| Log every Plex transcoder call (debugging) | `touch <plex-vpu folder>/capture`, output in `<plex-vpu folder>/transcoder-capture.log` |
+| Update the wrapper | re-run the installer (Docker: with `SKIP_FFMPEG=1`), or overwrite `transcoder-wrapper.sh` (no restart) |
+| Refresh jellyfin-ffmpeg | Docker: re-run `install.sh`, then recreate the container. Native: update the apt package, or re-run `install-native.sh` |
 | Dry run (print both commands) | `PLEX_VPU_DRYRUN=1 transcoder-wrapper.sh <plex args>` |
 
-The wrapper log rotates at 5 MB. Plex image updates are covered: the init script re-installs the stub every time the container starts.
+The wrapper log rotates at 5 MB. Plex updates are covered: the stub is re-installed every time the container (or, natively, the Plex service) starts.
 
 ## Limits
 
@@ -130,10 +168,14 @@ sudo PLEX_CONFIG=/path/to/plex/config ./uninstall.sh
 
 Then remove the plex-vpu lines from your compose file and `docker compose up -d --force-recreate`. A fresh container has Plex's original transcoder.
 
+Native install: `sudo ./uninstall-native.sh` removes everything it added, puts the original `Plex Transcoder` back and restarts Plex.
+
 ## Files
 
-- `install.sh` / `uninstall.sh`: host-side setup and removal
-- `custom-cont-init.d/50-plex-vpu.sh`: runs at container start, moves `Plex Transcoder` to `Plex Transcoder.orig` and installs a stub that calls the wrapper
+- `install.sh` / `uninstall.sh`: setup and removal for Docker installs
+- `install-native.sh` / `uninstall-native.sh`: setup and removal for native (systemd) installs
+- `lib/copy-ffmpeg.sh`: shared helpers (copying jellyfin-ffmpeg out of the Jellyfin image, device checks)
+- `custom-cont-init.d/50-plex-vpu.sh`: runs before Plex starts, moves `Plex Transcoder` to `Plex Transcoder.orig` and installs a stub that calls the wrapper
 - `plex-vpu/transcoder-wrapper.sh`: the logic
 - `docker-compose.example.yml`: compose additions
 

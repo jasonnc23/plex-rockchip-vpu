@@ -1,10 +1,11 @@
 #!/bin/bash
 # plex-rockchip-vpu installer
 #
-# Sets up Rockchip VPU (MPP/RGA) video transcoding for a linuxserver/plex container:
+# Sets up Rockchip VPU (MPP/RGA) video transcoding for Plex in Docker (linuxserver/plex or plexinc/pms-docker):
 #   1. copies jellyfin-ffmpeg (with rkmpp/rkrga support) out of the official Jellyfin image
 #   2. installs the init script that puts a stub in place of "Plex Transcoder" at every start
 #   3. installs the transcoder wrapper
+# For Plex installed natively (.deb / systemd), use install-native.sh instead.
 # It does NOT edit your compose file. See docker-compose.example.yml for the lines to add,
 # then recreate the container.
 #
@@ -29,42 +30,15 @@ info() { echo "[plex-vpu] $*"; }
 [ -n "$CFG" ] || die "set PLEX_CONFIG to the host folder mounted at /config in your Plex container"
 [ -d "$CFG" ] || die "PLEX_CONFIG=$CFG does not exist"
 command -v docker >/dev/null || die "docker not found"
-[ "$(uname -m)" = "aarch64" ] || die "this is for arm64 Rockchip hosts (uname -m says $(uname -m))"
-
-# ---- host checks -------------------------------------------------------------------------
-missing=""
-for d in /dev/mpp_service /dev/rga /dev/dma_heap /dev/dri; do
-  [ -e "$d" ] || missing="$missing $d"
-done
-[ -z "$missing" ] || die "missing device(s):$missing. A Rockchip BSP kernel with MPP and RGA is required."
-info "devices OK: /dev/mpp_service /dev/rga /dev/dma_heap /dev/dri"
+. "$HERE/lib/copy-ffmpeg.sh"
+check_rockchip_devices
 
 # ---- 1. jellyfin-ffmpeg ------------------------------------------------------------------
 FF="$CFG/jellyfin-ffmpeg"
 if [ -n "${SKIP_FFMPEG:-}" ] && [ -x "$FF/ffmpeg" ]; then
   info "keeping existing $FF"
 else
-  info "pulling $JF_IMAGE (only used to copy ffmpeg out of it)"
-  docker pull "$JF_IMAGE"
-  rm -rf "$FF.new"; mkdir -p "$FF.new"
-  # Copy jellyfin-ffmpeg, plus the shared libraries it needs from the Jellyfin image's Debian base
-  # (into syslib/), so it runs inside the Ubuntu-based Plex container. Core glibc libraries are left
-  # out: the Plex container's own glibc is used.
-  docker run --rm --entrypoint /bin/sh -v "$FF.new:/out" "$JF_IMAGE" -c '
-    set -e
-    cp -a /usr/lib/jellyfin-ffmpeg/. /out/
-    mkdir -p /out/syslib
-    for b in /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/lib/jellyfin-ffmpeg/ffprobe; do ldd "$b"; done \
-      | awk "/=> \\//{print \$3}" | sort -u | while read -r l; do
-        case "$l" in
-          /usr/lib/jellyfin-ffmpeg/*) ;;
-          */libc.so.*|*/libm.so.*|*/libpthread.so.*|*/libdl.so.*|*/librt.so.*|*/ld-linux*) ;;
-          *) cp -L "$l" /out/syslib/ ;;
-        esac
-      done
-    echo "copied $(ls /out/syslib | wc -l) support libraries"'
-  rm -rf "$FF"; mv "$FF.new" "$FF"
-  info "jellyfin-ffmpeg installed at $FF"
+  copy_jellyfin_ffmpeg "$FF" "$JF_IMAGE"
 fi
 
 # ---- 2 + 3. init script and wrapper ------------------------------------------------------
@@ -81,7 +55,10 @@ RG=$(getent group render | cut -d: -f3 || true)
 cat <<EOF
 
 [plex-vpu] Files are in place. Now add these to your Plex service in docker-compose
-(see docker-compose.example.yml), then recreate the container:
+(see docker-compose.example.yml), then recreate the container.
+Official plexinc/pms-docker image: mount the init script as
+"$CFG/custom-cont-init.d/50-plex-vpu.sh:/etc/cont-init.d/50-plex-vpu.sh:ro" instead of the
+custom-cont-init.d folder line.
 
     volumes:
       - "$CFG/custom-cont-init.d:/custom-cont-init.d:ro"
