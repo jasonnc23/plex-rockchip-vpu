@@ -1,5 +1,5 @@
 #!/bin/bash
-# plex-vpu transcoder wrapper v11
+# plex-vpu transcoder wrapper v12
 # Lives in the plex-vpu folder (/config/plex-vpu in Docker); the stub installed as "Plex Transcoder" execs it.
 #
 # For plain software video transcodes (libx264 + scale/format only), it splits the job in two:
@@ -11,6 +11,7 @@
 # passed to the original binary untouched.
 #
 # Kill switch: touch <plex-vpu folder>/disable  (every transcode goes to the original binary)
+# Debug:       touch <plex-vpu folder>/debug (stage 2 errors go to plex-vpu.log)
 # Dry run:     PLEX_VPU_DRYRUN=1 prints the two commands instead of running them.
 
 ORIG="${PLEX_VPU_ORIG:-/usr/lib/plexmediaserver/Plex Transcoder.orig}"
@@ -53,10 +54,12 @@ for ((i=0; i<n; i++)); do
 done
 [ "$in_count" -eq 1 ] || passthrough "inputs=$in_count"
 INPUT="${args[in_idx+1]}"
+# Live TV: Plex's second transcode reads its own live HLS session over HTTP (library files are paths).
+LIVE=""; case "$INPUT" in http://*|https://*) LIVE=1 ;; esac
 
 # Probe the input's streams once: index, container ID, type, codec.
-declare -A IDMAP=() NEWIDX=() SCODEC=() SLANG=() STITLE=()
-KEEP=(); nkeep=0; SRCDUR=""
+declare -A IDMAP=() NEWIDX=() SCODEC=() SLANG=() STITLE=() SEEN=() PCOD=() PLANG=() PTITLE=()
+KEEP=(); CAND=(); nkeep=0; SRCDUR=""
 while IFS= read -r line; do
   sidx=""; sid=""; stype=""; scod=""; slang=""; stitle=""
   IFS=$'\x1f' read -r -a kv <<< "$line"
@@ -67,11 +70,13 @@ while IFS= read -r line; do
     for f in "${kv[@]}"; do case "$f" in duration=[0-9]*) SRCDUR="${f#duration=}";; esac; done
     continue
   fi
+  # MPEG-TS and HLS inputs list every stream twice (once more under its program): count it once
+  [ -n "${SEEN[$sidx]}" ] && continue; SEEN[$sidx]=1
   [[ "$sid" =~ ^0x[0-9A-Fa-f]+$|^[0-9]+$ ]] && IDMAP[$((sid))]="$sidx"
   # Matroska (the pipe) can't carry data streams or unknown codecs: leave those out
   case "$stype:$scod" in data:*|attachment:*|*:unknown|*:bin_data) continue ;; esac
-  KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="$scod"; SLANG[$nkeep]="$slang"; STITLE[$nkeep]="$stitle"; nkeep=$((nkeep+1))
-done < <(timeout 10 "${JFRUN[@]}" "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
+  CAND+=("$sidx"); PCOD[$sidx]="$scod"; PLANG[$sidx]="$slang"; PTITLE[$sidx]="$stitle"
+done < <([ -z "$LIVE" ] && timeout 10 "${JFRUN[@]}" "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
 
 # Plex sometimes names streams by container ID ("0:#0x01", "-codec:#0x02") instead of index:
 # translate every #0xNN to the stream's index.
@@ -86,6 +91,22 @@ if printf '%s\n' "${args[@]}" | grep -q '#0x'; then
     args[k]="$a"
   done
 fi
+
+# Streams to carry through the pipe. Live TV: only the ones Plex uses (a live source can hold several
+# video renditions or streams that never get packets, and the muxer would wait for them forever).
+declare -A USED=()
+if [ -n "$LIVE" ]; then
+  for ((i=in_idx+2; i<n; i++)); do
+    [ "${args[i]}" = "-map" ] && [[ "${args[i+1]}" =~ ^0:([0-9]+) ]] && USED[${BASH_REMATCH[1]}]=1
+    rest="${args[i]}"
+    while [[ "$rest" =~ \[0:([0-9]+)\](.*)$ ]]; do USED[${BASH_REMATCH[1]}]=1; rest="${BASH_REMATCH[2]}"; done
+  done
+fi
+# (Live input isn't probed: opening a live stream twice costs seconds Plex doesn't wait for.)
+[ -n "$LIVE" ] && CAND=($(printf '%s\n' "${!USED[@]}" | sort -n))
+for sidx in "${CAND[@]}"; do
+  KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="${PCOD[$sidx]}"; SLANG[$nkeep]="${PLANG[$sidx]}"; STITLE[$nkeep]="${PTITLE[$sidx]}"; nkeep=$((nkeep+1))
+done
 
 # Output video encoder must be libx264 on output stream 0
 venc_idx=-1
@@ -152,7 +173,7 @@ BUFSIZE="${BUFSIZE:-$((MAXK*2))k}"
 # Dolby Vision profile 5 (no HDR10/SDR base layer) can't be tone-mapped this way: leave it to Plex.
 HDR=""
 JFPROBE="${JF%/*}/ffprobe"
-if [ -x "$JFPROBE" ] && [ -z "$PLEX_VPU_DRYRUN" ]; then
+if [ -x "$JFPROBE" ] && [ -z "$PLEX_VPU_DRYRUN" ] && [ -z "$LIVE" ]; then
   PROBE=$(timeout 10 "${JFRUN[@]}" "$JFPROBE" -v error -select_streams "$VSTREAM" \
     -show_entries stream=color_transfer:stream_side_data=dv_profile,dv_bl_signal_compatibility_id \
     -of default=nw=1 "$INPUT" 2>/dev/null)
@@ -164,7 +185,10 @@ fi
 [ -n "$PLEX_VPU_HDR_TEST" ] && HDR=1
 
 # ---- stage 1: hardware video, copy everything else, Matroska into a FIFO ----------------
-FIFO="$PWD/plex-vpu-$$.mkv"
+# Live TV uses MPEG-TS instead: Matroska must know the AAC setup before the first packet, which a
+# live ADTS stream can't give it on a pipe ("Error parsing AAC extradata").
+FIFO="$PWD/plex-vpu-$$.mkv"; PIPEFMT=matroska
+[ -n "$LIVE" ] && { FIFO="$PWD/plex-vpu-$$.ts"; PIPEFMT=mpegts; }
 VF="scale_rkrga=format=nv12"
 [ -n "$W" ] && VF="scale_rkrga=w=$W:h=$H:format=nv12"
 if [ -n "$HDR" ]; then
@@ -175,10 +199,16 @@ s1=("${JFRUN[@]}" "$JF" -hide_banner -nostdin -loglevel error
     -hwaccel rkmpp -hwaccel_output_format drm_prime)
 [ -n "$SS" ] && s1+=(-ss "$SS")
 for a in -noaccurate_seek; do printf '%s\n' "${args[@]:0:in_idx}" | grep -qx -- "$a" && s1+=("$a"); done
+# HLS reader options belong to the live input, which stage 1 now reads
+for ((i=0; i<in_idx; i++)); do [ "${args[i]}" = "-live_start_index" ] && s1+=(-live_start_index "${args[i+1]}"); done
 # input stream -> pipe stream index (identity if the probe failed)
 newi() { if [ "$nkeep" -gt 0 ]; then echo "${NEWIDX[$1]}"; else echo "$1"; fi; }
 NV=$(newi "$VSTREAM"); [ -n "$NV" ] || passthrough "video stream not kept"
-s1+=(-analyzeduration 20000000 -probesize 20000000 -i "$INPUT" -copyts -start_at_zero)
+if [ -n "$LIVE" ]; then
+  s1+=(-analyzeduration 1000000 -fflags nobuffer -i "$INPUT" -copyts -start_at_zero)
+else
+  s1+=(-analyzeduration 20000000 -probesize 20000000 -i "$INPUT" -copyts -start_at_zero)
+fi
 if [ "$nkeep" -gt 0 ]; then
   for k in "${KEEP[@]}"; do s1+=(-map "0:$k"); done
 else
@@ -198,31 +228,37 @@ done
 if [ -n "$SRCDUR" ]; then
   s1+=(-metadata:s:0 "DURATION=$(awk -v d="$SRCDUR" 'BEGIN{h=int(d/3600); m=int((d-h*3600)/60); printf "%02d:%02d:%012.9f", h, m, d-h*3600-m*60}')")
 fi
-for ((k=0; k<nkeep; k++)); do [ "${SCODEC[$k]}" = "mov_text" ] && s1+=("-c:$k" srt); done
+[ -z "$LIVE" ] && for ((k=0; k<nkeep; k++)); do [ "${SCODEC[$k]}" = "mov_text" ] && s1+=("-c:$k" srt); done
 s1+=("-filter:$NV" "$VF"
      "-c:$NV" h264_rkmpp "-b:$NV" "${AVGK}k" "-maxrate:$NV" "${MAXK}k" "-bufsize:$NV" "$BUFSIZE"
      "-g:$NV" "$GOP")
 # Keyframes on the same absolute grid Plex would use (DASH needs segment boundaries at n*seg_duration)
 [ -n "$KFEXPR" ] && s1+=("-force_key_frames:$NV" "$KFEXPR")
 s1+=(
-     -max_muxing_queue_size 4096 -avoid_negative_ts disabled -f matroska -y "$FIFO")
+     -max_muxing_queue_size 4096 -avoid_negative_ts disabled -f "$PIPEFMT" -y "$FIFO")
 
 # ---- stage 2: Plex's transcoder, input = FIFO, video = copy -------------------------------
 s2=()
 skip_next=0
+MP4OUT=""
+for ((i=in_idx+2; i<n; i++)); do
+  case "${args[i]}:${args[i+1]}" in -f:dash|-f:mp4|-f:mov|-segment_format:mp4|-hls_segment_type:fmp4) MP4OUT=1 ;; esac
+done
 drop_v0='^-(crf|maxrate|bufsize|r|preset|x264opts|x264-params|force_key_frames|profile|level|tune|g|pix_fmt|b):0$'
 for ((i=0; i<n; i++)); do
   a="${args[i]}"
   if [ "$i" -lt "$in_idx" ]; then
     # input-side per-stream options (-codec:N ...) refer to input stream N
     if [[ "$a" =~ ^(-[a-z_]+):([0-9]+)$ ]] && [ "$nkeep" -gt 0 ] && [ "${BASH_REMATCH[2]}" != "$VSTREAM" ]; then
-      ni="${NEWIDX[${BASH_REMATCH[2]}]}"; [ -n "$ni" ] || passthrough "input option for dropped stream: $a"
+      ni="${NEWIDX[${BASH_REMATCH[2]}]}"
+      if [ -z "$ni" ]; then [ -n "$LIVE" ] && { i=$((i+1)); continue; }; passthrough "input option for dropped stream: $a"; fi
       s2+=("${BASH_REMATCH[1]}:$ni" "${args[i+1]}"); i=$((i+1)); continue
     fi
     case "$a" in
       -ss) i=$((i+1)); continue ;;          # seek already done in stage 1
       "-codec:$VSTREAM"|"-c:$VSTREAM"|-codec:v|-c:v) i=$((i+1)); continue ;;  # video is now H.264, not the source codec
       -noaccurate_seek|-accurate_seek) continue ;;
+      -live_start_index) i=$((i+1)); continue ;;   # stage 1 reads the HLS now, stage 2 reads the pipe
     esac
     s2+=("$a"); continue
   fi
@@ -242,7 +278,12 @@ for ((i=0; i<n; i++)); do
     done
     s2+=(-filter_complex "$out$fcv"); i=$((i+1)); continue
   fi
-  if [ "$i" -eq "$venc_idx" ]; then s2+=(-codec:0 copy); i=$((i+1)); continue; fi
+  if [ "$i" -eq "$venc_idx" ]; then
+    s2+=(-codec:0 copy)
+    # H.264 copied out of MPEG-TS keeps the TS stream type as its tag, which MP4/DASH refuses
+    [ -n "$LIVE" ] && [ -n "$MP4OUT" ] && s2+=(-tag:0 avc1)
+    i=$((i+1)); continue
+  fi
   # Stage 1 already rebased to the file start (-copyts -start_at_zero), so the pipe carries the source
   # timeline. Plex's own -start_at_zero would rebase to the pipe's first packet (the seek point) and
   # break DASH, whose segments must sit at seek-time on the timeline.
@@ -264,9 +305,14 @@ rm -f "$FIFO"; mkfifo "$FIFO" || passthrough "mkfifo failed"
 "${s1[@]}" </dev/null >/dev/null 2> >(grep -v -e "Broken pipe" -e "Error muxing a packet" -e "Last message repeated" >> "$LOG") &
 S1PID=$!
 # If stage 1 dies straight away (device busy, unsupported input...), use the original transcoder instead.
-sleep 1
+if [ -n "$LIVE" ]; then sleep 0.3; else sleep 1; fi
 if ! kill -0 "$S1PID" 2>/dev/null; then rm -f "$FIFO"; passthrough "stage 1 exited early (see errors above)"; fi
 # When stage 1 ends, make sure stage 2 sees EOF even if stage 1 never opened the FIFO, then remove it.
 ( while kill -0 "$S1PID" 2>/dev/null; do sleep 2; done
   timeout 5 sh -c ': > "$1"' _ "$FIFO" 2>/dev/null; rm -f "$FIFO" ) </dev/null >/dev/null 2>&1 &
+# Debug: touch <plex-vpu folder>/debug to log stage 2's own errors here too
+if [ -e "$DIR/debug" ]; then
+  for k in "${!s2[@]}"; do [ "${s2[k]}" = "-loglevel" ] && [ "${s2[k+1]}" = "quiet" ] && s2[k+1]=error; done
+  exec "$ORIG" "${s2[@]}" 2> >(sed "s/^/[$$] s2: /" >> "$LOG")
+fi
 exec "$ORIG" "${s2[@]}"
