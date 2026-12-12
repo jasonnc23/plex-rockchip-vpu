@@ -60,7 +60,12 @@ Or set PLEX_VPU_FFMPEG=/path/to/ffmpeg."
   fi
 fi
 FFDIR="${FFMPEG%/*}"
-LD_LIBRARY_PATH="$FFDIR/lib:$FFDIR/syslib" "$FFMPEG" -hide_banner -encoders 2>/dev/null | grep -q h264_rkmpp \
+if [ -x "$FFDIR/syslib/ld.so" ]; then
+  FFRUN=("$FFDIR/syslib/ld.so" --library-path "$FFDIR/lib:$FFDIR/syslib")
+else
+  FFRUN=(env "LD_LIBRARY_PATH=$FFDIR/lib:$FFDIR/syslib")
+fi
+"${FFRUN[@]}" "$FFMPEG" -hide_banner -encoders 2>/dev/null | grep -q h264_rkmpp \
   || die "$FFMPEG does not list the h264_rkmpp encoder (missing libraries, or not a Rockchip build)"
 info "h264_rkmpp encoder OK"
 

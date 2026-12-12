@@ -80,5 +80,5 @@ custom-cont-init.d folder line.
 
 Test the VPU from inside the container (use a real file from your library):
 
-    docker exec -e LD_LIBRARY_PATH=/opt/jellyfin-ffmpeg/lib:/opt/jellyfin-ffmpeg/syslib plex /opt/jellyfin-ffmpeg/ffmpeg -hide_banner -encoders | grep rkmpp
+    docker exec plex /opt/jellyfin-ffmpeg/syslib/ld.so --library-path /opt/jellyfin-ffmpeg/lib:/opt/jellyfin-ffmpeg/syslib /opt/jellyfin-ffmpeg/ffmpeg -hide_banner -encoders | grep rkmpp
 EOF
