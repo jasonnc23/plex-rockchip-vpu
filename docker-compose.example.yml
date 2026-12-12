@@ -1,4 +1,6 @@
 # Example linuxserver/plex service with the plex-rockchip-vpu additions.
+# Official plexinc/pms-docker image: replace the custom-cont-init.d line with
+#   - "/path/to/plex/config/custom-cont-init.d/50-plex-vpu.sh:/etc/cont-init.d/50-plex-vpu.sh:ro"
 # Replace the /path/to/... placeholders. The lines marked "plex-vpu" are the ones this project needs;
 # keep the rest of your existing service as it is.
 services:

@@ -1,6 +1,6 @@
 #!/bin/bash
 # plex-vpu transcoder wrapper v8
-# Lives at /config/plex-vpu/transcoder-wrapper.sh; the stub installed as "Plex Transcoder" execs it.
+# Lives in the plex-vpu folder (/config/plex-vpu in Docker); the stub installed as "Plex Transcoder" execs it.
 #
 # For plain software video transcodes (libx264 + scale/format only), it splits the job in two:
 #   stage 1: jellyfin-ffmpeg decodes, scales (RGA) and encodes (h264_rkmpp) the video, copies every
@@ -10,12 +10,12 @@
 # Anything else (burned-in subs, tone mapping, deinterlace, audio-only, thumbnails, detection...) is
 # passed to the original binary untouched.
 #
-# Kill switch: touch /config/plex-vpu/disable   (every transcode goes to the original binary)
+# Kill switch: touch <plex-vpu folder>/disable  (every transcode goes to the original binary)
 # Dry run:     PLEX_VPU_DRYRUN=1 prints the two commands instead of running them.
 
 ORIG="${PLEX_VPU_ORIG:-/usr/lib/plexmediaserver/Plex Transcoder.orig}"
 JF="${PLEX_VPU_FFMPEG:-/opt/jellyfin-ffmpeg/ffmpeg}"
-JFLIB="/opt/jellyfin-ffmpeg/lib:/opt/jellyfin-ffmpeg/syslib"
+JFLIB="${JF%/*}/lib:${JF%/*}/syslib"
 DIR="${PLEX_VPU_DIR:-/config/plex-vpu}"
 LOG="$DIR/plex-vpu.log"
 
