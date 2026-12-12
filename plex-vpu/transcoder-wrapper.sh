@@ -1,0 +1,248 @@
+#!/bin/bash
+# plex-vpu transcoder wrapper v8
+# Lives at /config/plex-vpu/transcoder-wrapper.sh; the stub installed as "Plex Transcoder" execs it.
+#
+# For plain software video transcodes (libx264 + scale/format only), it splits the job in two:
+#   stage 1: jellyfin-ffmpeg decodes, scales (RGA) and encodes (h264_rkmpp) the video, copies every
+#            other stream unchanged, and writes Matroska into a FIFO in the session directory.
+#   stage 2: Plex's own transcoder reads the FIFO with video set to "copy" and does everything else
+#            (EAE audio, segmenting, manifest, progress callbacks) exactly as PMS asked.
+# Anything else (burned-in subs, tone mapping, deinterlace, audio-only, thumbnails, detection...) is
+# passed to the original binary untouched.
+#
+# Kill switch: touch /config/plex-vpu/disable   (every transcode goes to the original binary)
+# Dry run:     PLEX_VPU_DRYRUN=1 prints the two commands instead of running them.
+
+ORIG="${PLEX_VPU_ORIG:-/usr/lib/plexmediaserver/Plex Transcoder.orig}"
+JF="${PLEX_VPU_FFMPEG:-/opt/jellyfin-ffmpeg/ffmpeg}"
+JFLIB="/opt/jellyfin-ffmpeg/lib:/opt/jellyfin-ffmpeg/syslib"
+DIR="${PLEX_VPU_DIR:-/config/plex-vpu}"
+LOG="$DIR/plex-vpu.log"
+
+args=("$@")
+orig_args=("$@")
+
+# keep the log small: rotate at 5 MB (one old copy)
+if [ -z "$PLEX_VPU_DRYRUN" ] && [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 5242880 ]; then
+  mv -f "$LOG" "$LOG.old" 2>/dev/null
+fi
+
+log() { [ -n "$PLEX_VPU_DRYRUN" ] && { echo "LOG: $*" >&2; return; }; echo "$(date '+%F %T') [$$] $*" >> "$LOG" 2>/dev/null; }
+
+passthrough() {
+  log "passthrough: $1"
+  [ -n "$PLEX_VPU_DRYRUN" ] && { echo "PASSTHROUGH: $1"; exit 0; }
+  exec "$ORIG" "${orig_args[@]}"
+}
+
+[ -e "$DIR/disable" ] && passthrough "disabled"
+
+# ---- parse -------------------------------------------------------------------------------
+n=${#args[@]}
+in_idx=-1; in_count=0
+for ((i=0; i<n; i++)); do
+  if [ "${args[i]}" = "-i" ]; then in_idx=$i; in_count=$((in_count+1)); fi
+done
+[ "$in_count" -eq 1 ] || passthrough "inputs=$in_count"
+INPUT="${args[in_idx+1]}"
+
+# Probe the input's streams once: index, container ID, type, codec.
+declare -A IDMAP=() NEWIDX=() SCODEC=()
+KEEP=(); nkeep=0
+while IFS= read -r line; do
+  sidx=""; sid=""; stype=""; scod=""
+  IFS='|' read -r -a kv <<< "$line"
+  for f in "${kv[@]}"; do
+    case "$f" in index=*) sidx="${f#index=}";; id=*) sid="${f#id=}";; codec_type=*) stype="${f#codec_type=}";; codec_name=*) scod="${f#codec_name=}";; esac
+  done
+  [ -n "$sidx" ] || continue
+  [[ "$sid" =~ ^0x[0-9A-Fa-f]+$|^[0-9]+$ ]] && IDMAP[$((sid))]="$sidx"
+  # Matroska (the pipe) can't carry data streams or unknown codecs: leave those out
+  case "$stype:$scod" in data:*|attachment:*|*:unknown|*:bin_data) continue ;; esac
+  KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="$scod"; nkeep=$((nkeep+1))
+done < <(LD_LIBRARY_PATH="$JFLIB" timeout 10 "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name -of compact=p=0 "$INPUT" 2>/dev/null)
+
+# Plex sometimes names streams by container ID ("0:#0x01", "-codec:#0x02") instead of index:
+# translate every #0xNN to the stream's index.
+if printf '%s\n' "${args[@]}" | grep -q '#0x'; then
+  for k in "${!args[@]}"; do
+    a="${args[k]}"
+    while [[ "$a" =~ \#(0x[0-9A-Fa-f]+) ]]; do
+      hex="${BASH_REMATCH[1]}"; sidx="${IDMAP[$((hex))]}"
+      [ -n "$sidx" ] || passthrough "unknown stream id #$hex"
+      a="${a//"#$hex"/$sidx}"
+    done
+    args[k]="$a"
+  done
+fi
+
+# Output video encoder must be libx264 on output stream 0
+venc_idx=-1
+for ((i=in_idx+2; i<n; i++)); do
+  case "${args[i]}" in
+    -codec:0|-c:0|-c:v|-codec:v) [ "${args[i+1]}" = "libx264" ] && venc_idx=$i ;;
+  esac
+done
+[ "$venc_idx" -ge 0 ] || passthrough "no libx264 video encode"
+
+# Find the video filter_complex (the one that feeds output stream 0) and its -map.
+# Accept graphs made only of scale/format/tone-mapping style filters; anything else
+# (subtitle overlay, deinterlace, crop, pad...) goes to Plex's own path.
+vfc_idx=-1; vmap_idx=-1; VSTREAM=""; W=""; H=""
+ok_filters=' scale format zscale tonemap tonemapx setparams setsar colorspace null fps '
+for ((i=in_idx+2; i<n; i++)); do
+  [ "${args[i]}" = "-filter_complex" ] || continue
+  fc="${args[i+1]}"
+  case "$fc" in *aresample*|*\[0:*\]\ a*) continue ;; esac   # audio graph
+  [[ "$fc" =~ ^\[0:([0-9]+)\] ]] || passthrough "video filter without [0:N] input: $fc"
+  VSTREAM="${BASH_REMATCH[1]}"
+  [[ "$fc" =~ \[([A-Za-z0-9_]+)\]$ ]] || passthrough "video filter without output label: $fc"
+  out_label="${BASH_REMATCH[1]}"
+  stripped=$(printf '%s' "$fc" | sed -E 's/\[[^]]*\]//g')
+  IFS=$'\n' read -r -d '' -a pieces < <(printf '%s' "$stripped" | tr ',;' '\n\n'; printf '\0')
+  for pc in "${pieces[@]}"; do
+    nm="${pc%%=*}"; [ -z "$nm" ] && continue
+    case "$ok_filters" in *" $nm "*) ;; *) passthrough "unsupported video filter '$nm': $fc" ;; esac
+  done
+  if [[ "$fc" =~ scale=w=([0-9]+):h=([0-9]+) ]] || [[ "$fc" =~ scale=([0-9]+):([0-9]+) ]]; then
+    W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
+  fi
+  vfc_idx=$i
+  [ "${args[i+2]}" = "-map" ] && [ "${args[i+3]}" = "[$out_label]" ] && vmap_idx=$((i+2))
+  break
+done
+[ "$vfc_idx" -ge 0 ] || passthrough "no video filter_complex"
+[ "$vmap_idx" -ge 0 ] || passthrough "video map not found after filter"
+
+# Encoder settings PMS asked for (stream 0)
+MAXRATE=""; BUFSIZE=""; KF=""; SEGTIME=""; FPS=""; SS=""
+for ((i=0; i<n; i++)); do
+  case "${args[i]}" in
+    -maxrate:0) MAXRATE="${args[i+1]}" ;;
+    -bufsize:0) BUFSIZE="${args[i+1]}" ;;
+    -r:0) FPS="${args[i+1]}" ;;
+    -force_key_frames:0) KFEXPR="${args[i+1]}"; [[ "${args[i+1]}" =~ n_forced\*([0-9.]+) ]] && KF="${BASH_REMATCH[1]}" ;;
+    -segment_time) SEGTIME="${args[i+1]}" ;;
+    -ss) [ "$i" -lt "$in_idx" ] && SS="${args[i+1]}" ;;
+  esac
+done
+[ -n "$MAXRATE" ] || passthrough "no maxrate"
+KF="${KF:-${SEGTIME:-8}}"
+FPS="${FPS:-24}"
+GOP=$(awk -v f="$FPS" -v k="$KF" 'BEGIN{g=int(f*k+0.5); if(g<1)g=48; print g}')
+# target average a bit under the cap, like Plex's CRF+maxrate
+to_k() { local v="$1"; case "$v" in *k|*K) echo "${v%[kK]}";; *M|*m) awk -v x="${v%[mM]}" 'BEGIN{print int(x*1000)}';; *) awk -v x="$v" 'BEGIN{print int(x/1000)}';; esac; }
+MAXK=$(to_k "$MAXRATE")
+AVGK=$(( MAXK * 85 / 100 ))
+BUFSIZE="${BUFSIZE:-$((MAXK*2))k}"
+
+# HDR / HLG: RK3576's RGA can't output 10-bit, so tone-map on the CPU after RGA has shrunk the
+# picture to 8-bit at the target size (fast at 720p/1080p; slight banding possible).
+# Dolby Vision profile 5 (no HDR10/SDR base layer) can't be tone-mapped this way: leave it to Plex.
+HDR=""
+JFPROBE="${JF%/*}/ffprobe"
+if [ -x "$JFPROBE" ] && [ -z "$PLEX_VPU_DRYRUN" ]; then
+  PROBE=$(LD_LIBRARY_PATH="$JFLIB" timeout 10 "$JFPROBE" -v error -select_streams "0:$VSTREAM" \
+    -show_entries stream=color_transfer:stream_side_data=dv_profile,dv_bl_signal_compatibility_id \
+    -of default=nw=1 "$INPUT" 2>/dev/null)
+  case "$PROBE" in *smpte2084*|*arib-std-b67*) HDR=1 ;; esac
+  if [[ "$PROBE" == *dv_profile=* ]] && [[ "$PROBE" == *dv_bl_signal_compatibility_id=0* ]]; then
+    passthrough "Dolby Vision without HDR10 base layer"
+  fi
+fi
+[ -n "$PLEX_VPU_HDR_TEST" ] && HDR=1
+
+# ---- stage 1: hardware video, copy everything else, Matroska into a FIFO ----------------
+FIFO="$PWD/plex-vpu-$$.mkv"
+VF="scale_rkrga=format=nv12"
+[ -n "$W" ] && VF="scale_rkrga=w=$W:h=$H:format=nv12"
+if [ -n "$HDR" ]; then
+  VF="$VF,hwdownload,format=nv12,format=p010le,tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=nv12"
+fi
+
+s1=("$JF" -hide_banner -nostdin -loglevel error
+    -hwaccel rkmpp -hwaccel_output_format drm_prime)
+[ -n "$SS" ] && s1+=(-ss "$SS")
+for a in -noaccurate_seek; do printf '%s\n' "${args[@]:0:in_idx}" | grep -qx -- "$a" && s1+=("$a"); done
+# input stream -> pipe stream index (identity if the probe failed)
+newi() { if [ "$nkeep" -gt 0 ]; then echo "${NEWIDX[$1]}"; else echo "$1"; fi; }
+NV=$(newi "$VSTREAM"); [ -n "$NV" ] || passthrough "video stream not kept"
+s1+=(-analyzeduration 20000000 -probesize 20000000 -i "$INPUT" -copyts -start_at_zero)
+if [ "$nkeep" -gt 0 ]; then
+  for k in "${KEEP[@]}"; do s1+=(-map "0:$k"); done
+else
+  s1+=(-map 0)
+fi
+s1+=(-c copy)
+for ((k=0; k<nkeep; k++)); do [ "${SCODEC[$k]}" = "mov_text" ] && s1+=("-c:$k" srt); done
+s1+=("-filter:$NV" "$VF"
+     "-c:$NV" h264_rkmpp "-b:$NV" "${AVGK}k" "-maxrate:$NV" "${MAXK}k" "-bufsize:$NV" "$BUFSIZE"
+     "-g:$NV" "$GOP")
+# Keyframes on the same absolute grid Plex would use (DASH needs segment boundaries at n*seg_duration)
+[ -n "$KFEXPR" ] && s1+=("-force_key_frames:$NV" "$KFEXPR")
+s1+=(
+     -max_muxing_queue_size 4096 -avoid_negative_ts disabled -f matroska -y "$FIFO")
+
+# ---- stage 2: Plex's transcoder, input = FIFO, video = copy -------------------------------
+s2=()
+skip_next=0
+drop_v0='^-(crf|maxrate|bufsize|r|preset|x264opts|x264-params|force_key_frames|profile|level|tune|g|pix_fmt|b):0$'
+for ((i=0; i<n; i++)); do
+  a="${args[i]}"
+  if [ "$i" -lt "$in_idx" ]; then
+    # input-side per-stream options (-codec:N ...) refer to input stream N
+    if [[ "$a" =~ ^(-[a-z_]+):([0-9]+)$ ]] && [ "$nkeep" -gt 0 ] && [ "${BASH_REMATCH[2]}" != "$VSTREAM" ]; then
+      ni="${NEWIDX[${BASH_REMATCH[2]}]}"; [ -n "$ni" ] || passthrough "input option for dropped stream: $a"
+      s2+=("${BASH_REMATCH[1]}:$ni" "${args[i+1]}"); i=$((i+1)); continue
+    fi
+    case "$a" in
+      -ss) i=$((i+1)); continue ;;          # seek already done in stage 1
+      "-codec:$VSTREAM"|"-c:$VSTREAM"|-codec:v|-c:v) i=$((i+1)); continue ;;  # video is now H.264, not the source codec
+      -noaccurate_seek|-accurate_seek) continue ;;
+    esac
+    s2+=("$a"); continue
+  fi
+  if [ "$i" -eq "$in_idx" ]; then s2+=(-i "$FIFO"); i=$((i+1)); continue; fi
+  if [ "$i" -eq "$vfc_idx" ]; then i=$((i+1)); continue; fi       # drop video filter graph
+  if [ "$i" -eq "$vmap_idx" ]; then s2+=(-map "0:$NV"); i=$((i+1)); continue; fi
+  # -map 0:N and [0:N] in filter graphs refer to input streams: point them at the pipe's indices
+  if [ "$nkeep" -gt 0 ] && [ "$a" = "-map" ] && [[ "${args[i+1]}" =~ ^0:([0-9]+)(.*)$ ]]; then
+    ni="${NEWIDX[${BASH_REMATCH[1]}]}"; [ -n "$ni" ] || passthrough "map of dropped stream ${args[i+1]}"
+    s2+=(-map "0:$ni${BASH_REMATCH[2]}"); i=$((i+1)); continue
+  fi
+  if [ "$nkeep" -gt 0 ] && [ "$a" = "-filter_complex" ]; then
+    fcv="${args[i+1]}"; out=""
+    while [[ "$fcv" =~ ^([^[]*)\[0:([0-9]+)\](.*)$ ]]; do
+      ni="${NEWIDX[${BASH_REMATCH[2]}]}"; [ -n "$ni" ] || passthrough "filter uses dropped stream"
+      out+="${BASH_REMATCH[1]}[0:$ni]"; fcv="${BASH_REMATCH[3]}"
+    done
+    s2+=(-filter_complex "$out$fcv"); i=$((i+1)); continue
+  fi
+  if [ "$i" -eq "$venc_idx" ]; then s2+=(-codec:0 copy); i=$((i+1)); continue; fi
+  # Stage 1 already rebased to the file start (-copyts -start_at_zero), so the pipe carries the source
+  # timeline. Plex's own -start_at_zero would rebase to the pipe's first packet (the seek point) and
+  # break DASH, whose segments must sit at seek-time on the timeline.
+  if [ "$a" = "-start_at_zero" ]; then continue; fi
+  if [[ "$a" =~ $drop_v0 ]]; then i=$((i+1)); continue; fi
+  s2+=("$a")
+done
+
+if [ -n "$PLEX_VPU_DRYRUN" ]; then
+  echo "STAGE1:"; printf '%q ' "${s1[@]}"; echo
+  echo "STAGE2:"; printf '%q ' "$ORIG" "${s2[@]}"; echo
+  exit 0
+fi
+
+log "hw${HDR:+ (HDR tone-mapped)}: ${W:-src}x${H:-src} ${AVGK}k/${MAXK}k gop=$GOP ss=${SS:-0} in=$INPUT"
+log "s1: $(printf '%q ' "${s1[@]}")"
+log "s2: $(printf '%q ' "${s2[@]}")"
+rm -f "$FIFO"; mkfifo "$FIFO" || passthrough "mkfifo failed"
+LD_LIBRARY_PATH="$JFLIB" "${s1[@]}" </dev/null >/dev/null 2> >(grep -v -e "Broken pipe" -e "Error muxing a packet" -e "Last message repeated" >> "$LOG") &
+S1PID=$!
+# If stage 1 dies straight away (device busy, unsupported input...), use the original transcoder instead.
+sleep 1
+if ! kill -0 "$S1PID" 2>/dev/null; then rm -f "$FIFO"; passthrough "stage 1 exited early (see errors above)"; fi
+# When stage 1 ends, make sure stage 2 sees EOF even if stage 1 never opened the FIFO, then remove it.
+( while kill -0 "$S1PID" 2>/dev/null; do sleep 2; done
+  timeout 5 sh -c ': > "$1"' _ "$FIFO" 2>/dev/null; rm -f "$FIFO" ) </dev/null >/dev/null 2>&1 &
+exec "$ORIG" "${s2[@]}"

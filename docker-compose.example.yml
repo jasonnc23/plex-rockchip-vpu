@@ -1,0 +1,31 @@
+# Example linuxserver/plex service with the plex-rockchip-vpu additions.
+# Replace the /path/to/... placeholders. The lines marked "plex-vpu" are the ones this project needs;
+# keep the rest of your existing service as it is.
+services:
+  plex:
+    image: lscr.io/linuxserver/plex:latest
+    container_name: plex
+    network_mode: host
+    environment:
+      - PUID=1000             # tested with PUID=0/PGID=0; see README
+      - PGID=1000
+      - TZ=Etc/UTC
+      - VERSION=docker
+    volumes:
+      - "/path/to/plex/config:/config"
+      - "/path/to/media:/media"
+      - "/path/to/plex/config/custom-cont-init.d:/custom-cont-init.d:ro"   # plex-vpu
+      - "/path/to/plex/config/jellyfin-ffmpeg:/opt/jellyfin-ffmpeg:ro"     # plex-vpu
+    devices:                                                                # plex-vpu
+      - /dev/dri:/dev/dri
+      - /dev/dma_heap:/dev/dma_heap
+      - /dev/rga:/dev/rga
+      - /dev/mpp_service:/dev/mpp_service
+      - /dev/mali0:/dev/mali0   # optional; remove if your host has no /dev/mali0
+    group_add:                                                              # plex-vpu
+      - "44"    # video group id on the host:  getent group video
+      - "105"   # render group id on the host: getent group render
+    security_opt:                                                           # plex-vpu
+      - systempaths=unconfined   # MPP reads /proc/device-tree/compatible
+      - apparmor=unconfined
+    restart: unless-stopped

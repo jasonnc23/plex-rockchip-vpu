@@ -1,0 +1,116 @@
+# plex-rockchip-vpu
+
+Hardware video transcoding for **Plex Media Server on Rockchip SoCs** (RK3576, probably RK3588), using the VPU (MPP) and RGA scaler through [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg).
+
+Plex has no Rockchip hardware transcoding. This project puts a small shell wrapper in front of Plex's own transcoder: the video part of a transcode runs on the VPU, and Plex's transcoder still does everything else (audio, segmenting, DASH/HLS, progress reporting). Anything the wrapper doesn't recognise goes to Plex's original transcoder unchanged.
+
+> Unofficial and unsupported by Plex. It works by replacing a file inside the Plex container at every start. Keep the kill switch in mind (see below).
+
+## Tested on
+
+| | |
+|---|---|
+| Hardware | UGREEN NASync DH2300 (RK3576, 4 GB) |
+| OS / kernel | UGOS Pro, Rockchip BSP kernel 6.1 |
+| Container | `lscr.io/linuxserver/plex` (arm64), run with `PUID=0`/`PGID=0` |
+| Clients | Plex Android, LG webOS TV app, Plex Web (DASH) |
+
+Results on that box: 1080p H.264 → 720p and 4K HEVC → 1080p/720p at real time or faster, seeking works, two 4K transcodes at once. HDR10, HLG and Dolby Vision with an HDR10 base layer are tone-mapped to SDR.
+
+**Not tested:** RK3588/RK3568 boards, other NAS brands, non-BSP (mainline) kernels, other Plex images, running with a non-root `PUID`. Reports welcome.
+
+## How it works
+
+For a plain software video transcode (Plex asks for `libx264` with only scale/format/tone-map filters):
+
+1. **Stage 1** (jellyfin-ffmpeg): VPU decode → RGA scale → `h264_rkmpp` encode at Plex's bitrate, keyframe grid and seek point. Every other stream is copied. Output is Matroska into a FIFO.
+2. **Stage 2** (Plex's original transcoder): reads the FIFO with video set to `copy` and runs the rest of Plex's command exactly as asked.
+
+Passed to Plex's original transcoder untouched: burned-in subtitles, deinterlacing, crop/pad and other filters, audio-only jobs, thumbnails, intro/credit detection, Dolby Vision profile 5, and anything that fails to parse. If stage 1 dies at start-up, the job falls back to stock too.
+
+No binaries are shipped here. The installer copies jellyfin-ffmpeg out of the official `jellyfin/jellyfin` image on your machine.
+
+## Requirements
+
+- arm64 Rockchip host with the BSP kernel: `/dev/mpp_service`, `/dev/rga`, `/dev/dma_heap`, `/dev/dri` must exist
+- Docker, and Plex running as `linuxserver/plex` (the `/custom-cont-init.d` hook is a linuxserver feature)
+- Plex Pass is **not** needed: the wrapper sees every transcode Plex starts
+
+## Install
+
+On the Docker host, as root:
+
+```sh
+git clone https://github.com/jasonnc23/plex-rockchip-vpu.git
+cd plex-rockchip-vpu
+sudo PLEX_CONFIG=/path/to/plex/config ./install.sh
+```
+
+`PLEX_CONFIG` is the host folder you mount at `/config` in the Plex container. The installer:
+
+- checks the Rockchip devices exist
+- pulls `jellyfin/jellyfin:latest` and copies its ffmpeg (plus the libraries it needs) to `$PLEX_CONFIG/jellyfin-ffmpeg`
+- installs `$PLEX_CONFIG/custom-cont-init.d/50-plex-vpu.sh` and `$PLEX_CONFIG/plex-vpu/transcoder-wrapper.sh`
+- prints the compose lines to add, with your host's `video`/`render` group IDs filled in
+
+It does not touch your compose file. Add the lines it prints (or compare with [`docker-compose.example.yml`](docker-compose.example.yml)), then:
+
+```sh
+docker compose up -d --force-recreate
+docker logs plex 2>&1 | grep plex-vpu      # expect: [plex-vpu] stub installed
+```
+
+Play something with a low quality setting on a client (for example 720p 2 Mbps) and check the log:
+
+```sh
+tail -f /path/to/plex/config/plex-vpu/plex-vpu.log
+```
+
+A line starting `hw:` means the VPU took the job. `passthrough:` lines say why a job went to Plex's own transcoder.
+
+## Day to day
+
+| What | How |
+|---|---|
+| Turn it off (all transcodes go stock) | `touch $PLEX_CONFIG/plex-vpu/disable` (no restart) |
+| Turn it back on | `rm $PLEX_CONFIG/plex-vpu/disable` |
+| Log every Plex transcoder call (debugging) | `touch $PLEX_CONFIG/plex-vpu/capture`, output in `$PLEX_CONFIG/transcoder-capture.log` |
+| Update the wrapper | re-run `install.sh` with `SKIP_FFMPEG=1`, or overwrite `transcoder-wrapper.sh` (no restart) |
+| Refresh jellyfin-ffmpeg | re-run `install.sh`, then recreate the container |
+| Dry run (print both commands) | `PLEX_VPU_DRYRUN=1 transcoder-wrapper.sh <plex args>` |
+
+The wrapper log rotates at 5 MB. Plex image updates are covered: the init script re-installs the stub every time the container starts.
+
+## Limits
+
+- Output video is always H.264.
+- HDR tone mapping runs on the CPU (RK3576's RGA can't output 10-bit), after the VPU/RGA have shrunk the picture. Fine for one or two 720p/1080p streams; slight banding is possible.
+- Dolby Vision profile 5 is left to Plex (which may refuse it).
+- Burned-in subtitles use Plex's software path.
+- A Plex update that changes its transcoder arguments makes the wrapper fall back to stock for what it doesn't recognise. Worst case, use the kill switch.
+- A kernel or firmware update that drops `/dev/mpp_service` or `/dev/rga` stops the container starting with those devices listed. Remove them from the compose to get stock Plex back.
+
+## Uninstall
+
+```sh
+sudo PLEX_CONFIG=/path/to/plex/config ./uninstall.sh
+```
+
+Then remove the plex-vpu lines from your compose file and `docker compose up -d --force-recreate`. A fresh container has Plex's original transcoder.
+
+## Files
+
+- `install.sh` / `uninstall.sh`: host-side setup and removal
+- `custom-cont-init.d/50-plex-vpu.sh`: runs at container start, moves `Plex Transcoder` to `Plex Transcoder.orig` and installs a stub that calls the wrapper
+- `plex-vpu/transcoder-wrapper.sh`: the logic
+- `docker-compose.example.yml`: compose additions
+
+## Credits
+
+- [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) and the nyanmisaka Rockchip MPP/RGA work that makes the hardware path possible
+- The [Hunder guide](https://hunder.jp/posts/jellyfin-12-hardware-transcoding-docker-ugreen-dh2300) for the DH2300 container device setup
+- Earlier Plex transcoder replacement projects (raspi-plex-transcode, Plex-Remote-Transcoder, UnicornTranscoder) for showing PMS accepts a substituted transcoder
+
+## License
+
+MIT. jellyfin-ffmpeg and Plex are under their own licenses and are not distributed here.
