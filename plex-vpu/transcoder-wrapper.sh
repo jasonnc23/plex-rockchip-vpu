@@ -1,5 +1,5 @@
 #!/bin/bash
-# plex-vpu transcoder wrapper v9
+# plex-vpu transcoder wrapper v10
 # Lives in the plex-vpu folder (/config/plex-vpu in Docker); the stub installed as "Plex Transcoder" execs it.
 #
 # For plain software video transcodes (libx264 + scale/format only), it splits the job in two:
@@ -47,20 +47,20 @@ done
 INPUT="${args[in_idx+1]}"
 
 # Probe the input's streams once: index, container ID, type, codec.
-declare -A IDMAP=() NEWIDX=() SCODEC=()
+declare -A IDMAP=() NEWIDX=() SCODEC=() SLANG=() STITLE=()
 KEEP=(); nkeep=0
 while IFS= read -r line; do
-  sidx=""; sid=""; stype=""; scod=""
-  IFS='|' read -r -a kv <<< "$line"
+  sidx=""; sid=""; stype=""; scod=""; slang=""; stitle=""
+  IFS=$'\x1f' read -r -a kv <<< "$line"
   for f in "${kv[@]}"; do
-    case "$f" in index=*) sidx="${f#index=}";; id=*) sid="${f#id=}";; codec_type=*) stype="${f#codec_type=}";; codec_name=*) scod="${f#codec_name=}";; esac
+    case "$f" in index=*) sidx="${f#index=}";; id=*) sid="${f#id=}";; codec_type=*) stype="${f#codec_type=}";; codec_name=*) scod="${f#codec_name=}";; tag:language=*) slang="${f#tag:language=}";; tag:title=*) stitle="${f#tag:title=}";; esac
   done
   [ -n "$sidx" ] || continue
   [[ "$sid" =~ ^0x[0-9A-Fa-f]+$|^[0-9]+$ ]] && IDMAP[$((sid))]="$sidx"
   # Matroska (the pipe) can't carry data streams or unknown codecs: leave those out
   case "$stype:$scod" in data:*|attachment:*|*:unknown|*:bin_data) continue ;; esac
-  KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="$scod"; nkeep=$((nkeep+1))
-done < <(LD_LIBRARY_PATH="$JFLIB" timeout 10 "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name -of compact=p=0 "$INPUT" 2>/dev/null)
+  KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="$scod"; SLANG[$nkeep]="$slang"; STITLE[$nkeep]="$stitle"; nkeep=$((nkeep+1))
+done < <(LD_LIBRARY_PATH="$JFLIB" timeout 10 "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
 
 # Plex sometimes names streams by container ID ("0:#0x01", "-codec:#0x02") instead of index:
 # translate every #0xNN to the stream's index.
@@ -173,7 +173,15 @@ if [ "$nkeep" -gt 0 ]; then
 else
   s1+=(-map 0)
 fi
-s1+=(-c copy)
+# Don't copy the source's metadata: mkvmerge's per-track statistics tags (BPS, NUMBER_OF_BYTES,
+# DURATION...) describe the original video, and Plex estimates the length of the tag-carrying,
+# duration-less pipe from them (e.g. 5.6 GB at 6 Mbps = "2 hours" for a 31-minute episode).
+# Keep only each stream's language and title.
+s1+=(-c copy -map_metadata -1)
+for ((k=0; k<nkeep; k++)); do
+  [ -n "${SLANG[$k]}" ] && s1+=("-metadata:s:$k" "language=${SLANG[$k]}")
+  [ -n "${STITLE[$k]}" ] && s1+=("-metadata:s:$k" "title=${STITLE[$k]}")
+done
 for ((k=0; k<nkeep; k++)); do [ "${SCODEC[$k]}" = "mov_text" ] && s1+=("-c:$k" srt); done
 s1+=("-filter:$NV" "$VF"
      "-c:$NV" h264_rkmpp "-b:$NV" "${AVGK}k" "-maxrate:$NV" "${MAXK}k" "-bufsize:$NV" "$BUFSIZE"
