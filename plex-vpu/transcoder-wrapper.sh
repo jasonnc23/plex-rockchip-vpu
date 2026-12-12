@@ -11,6 +11,7 @@
 # passed to the original binary untouched.
 #
 # Kill switch: touch <plex-vpu folder>/disable  (every transcode goes to the original binary)
+# Debug:       touch <plex-vpu folder>/debug (stage 2 errors go to plex-vpu.log)
 # Dry run:     PLEX_VPU_DRYRUN=1 prints the two commands instead of running them.
 
 ORIG="${PLEX_VPU_ORIG:-/usr/lib/plexmediaserver/Plex Transcoder.orig}"
@@ -304,4 +305,9 @@ if ! kill -0 "$S1PID" 2>/dev/null; then rm -f "$FIFO"; passthrough "stage 1 exit
 # When stage 1 ends, make sure stage 2 sees EOF even if stage 1 never opened the FIFO, then remove it.
 ( while kill -0 "$S1PID" 2>/dev/null; do sleep 2; done
   timeout 5 sh -c ': > "$1"' _ "$FIFO" 2>/dev/null; rm -f "$FIFO" ) </dev/null >/dev/null 2>&1 &
+# Debug: touch <plex-vpu folder>/debug to log stage 2's own errors here too
+if [ -e "$DIR/debug" ]; then
+  for k in "${!s2[@]}"; do [ "${s2[k]}" = "-loglevel" ] && [ "${s2[k+1]}" = "quiet" ] && s2[k+1]=error; done
+  exec "$ORIG" "${s2[@]}" 2> >(sed "s/^/[$$] s2: /" >> "$LOG")
+fi
 exec "$ORIG" "${s2[@]}"
