@@ -71,8 +71,10 @@ The first line is your config folder (use it as `PLEX_CONFIG` below), the second
 cd /tmp
 curl -L https://github.com/jasonnc23/plex-rockchip-vpu/archive/refs/heads/main.tar.gz | tar xz
 cd plex-rockchip-vpu-main
-PLEX_CONFIG=/path/to/plex/config ./install.sh
+PLEX_CONFIG=/path/to/plex/config bash ./install.sh
 ```
+
+(`bash ./install.sh` rather than `./install.sh`: some NAS systems, UGOS included, mount `/tmp` so scripts there can't be run directly.)
 
 The installer:
 
@@ -123,7 +125,7 @@ Then:
 cd /tmp
 curl -L https://github.com/jasonnc23/plex-rockchip-vpu/archive/refs/heads/main.tar.gz | tar xz
 cd plex-rockchip-vpu-main
-sudo ./install-native.sh
+sudo bash ./install-native.sh
 ```
 
 The installer:
@@ -163,12 +165,12 @@ The wrapper log rotates at 5 MB. Plex updates are covered: the stub is re-instal
 ## Uninstall
 
 ```sh
-sudo PLEX_CONFIG=/path/to/plex/config ./uninstall.sh
+sudo PLEX_CONFIG=/path/to/plex/config bash ./uninstall.sh
 ```
 
 Then remove the plex-vpu lines from your compose file and `docker compose up -d --force-recreate`. A fresh container has Plex's original transcoder.
 
-Native install: `sudo ./uninstall-native.sh` removes everything it added, puts the original `Plex Transcoder` back and restarts Plex.
+Native install: `sudo bash ./uninstall-native.sh` removes everything it added, puts the original `Plex Transcoder` back and restarts Plex.
 
 ## Files
 

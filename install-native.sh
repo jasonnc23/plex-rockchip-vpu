@@ -114,5 +114,5 @@ cat <<EOF
 
 Log:          $VPU_DIR/plex-vpu.log   (a line starting "hw:" means the VPU took a transcode)
 Kill switch:  touch $VPU_DIR/disable  (no restart needed)
-Uninstall:    sudo ./uninstall-native.sh
+Uninstall:    sudo bash ./uninstall-native.sh
 EOF
