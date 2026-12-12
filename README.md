@@ -34,7 +34,7 @@ No binaries are shipped here. The installer copies jellyfin-ffmpeg out of the of
 
 - arm64 Rockchip host with the BSP kernel: `/dev/mpp_service`, `/dev/rga`, `/dev/dma_heap`, `/dev/dri` must exist
 - Docker, and Plex running as `linuxserver/plex` (the `/custom-cont-init.d` hook is a linuxserver feature)
-- Plex Pass is **not** needed: the wrapper sees every transcode Plex starts
+- Plex Pass should not be needed for this: Plex's software transcoding is free, and the wrapper takes over those software transcodes rather than using Plex's hardware option. (Plex's own rules for remote streaming still apply.) Not yet confirmed on a server without Plex Pass.
 
 ## Install
 
