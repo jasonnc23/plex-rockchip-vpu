@@ -32,3 +32,28 @@ WRAP
 chmod 755 "$T"
 mkdir -p "$VPU_DIR" && chmod 777 "$VPU_DIR"
 echo "[plex-vpu] stub installed"
+
+# Containers only: let the user Plex runs as (abc in linuxserver/plex, plex in pms-docker) open the
+# VPU/RGA devices. Both images switch to that user with its /etc/group memberships, so compose's
+# group_add doesn't reach Plex, and their own init only fixes up /dev/dri.
+# (Native installs get SupplementaryGroups/udev from install-native.sh instead.)
+if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+  U="${PLEX_VPU_USER:-}"
+  [ -n "$U" ] || for u in abc plex; do id "$u" >/dev/null 2>&1 && { U=$u; break; }; done
+  if [ -n "$U" ] && [ "$(id -u "$U")" != 0 ]; then
+    for d in /dev/mpp_service /dev/rga /dev/dma_heap/* /dev/dri/* /dev/mali0; do
+      [ -c "$d" ] || continue
+      g=$(stat -c %g "$d")
+      if [ "$g" = 0 ]; then
+        # root-owned node (this is the container's own copy): hand it to the Plex user's group
+        chgrp "$(id -g "$U")" "$d"
+      elif ! id -G "$U" | tr ' ' '\n' | grep -qx "$g"; then
+        name=$(getent group "$g" | cut -d: -f1)
+        if [ -z "$name" ]; then name="plexvpu$g"; groupadd -o -g "$g" "$name"; fi
+        usermod -a -G "$name" "$U"
+      fi
+      chmod g+rw "$d"
+    done
+    echo "[plex-vpu] device access set up for user $U"
+  fi
+fi
