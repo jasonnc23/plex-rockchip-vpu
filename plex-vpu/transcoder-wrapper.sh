@@ -1,5 +1,5 @@
 #!/bin/bash
-# plex-vpu transcoder wrapper v10
+# plex-vpu transcoder wrapper v11
 # Lives in the plex-vpu folder (/config/plex-vpu in Docker); the stub installed as "Plex Transcoder" execs it.
 #
 # For plain software video transcodes (libx264 + scale/format only), it splits the job in two:
@@ -48,19 +48,22 @@ INPUT="${args[in_idx+1]}"
 
 # Probe the input's streams once: index, container ID, type, codec.
 declare -A IDMAP=() NEWIDX=() SCODEC=() SLANG=() STITLE=()
-KEEP=(); nkeep=0
+KEEP=(); nkeep=0; SRCDUR=""
 while IFS= read -r line; do
   sidx=""; sid=""; stype=""; scod=""; slang=""; stitle=""
   IFS=$'\x1f' read -r -a kv <<< "$line"
   for f in "${kv[@]}"; do
     case "$f" in index=*) sidx="${f#index=}";; id=*) sid="${f#id=}";; codec_type=*) stype="${f#codec_type=}";; codec_name=*) scod="${f#codec_name=}";; tag:language=*) slang="${f#tag:language=}";; tag:title=*) stitle="${f#tag:title=}";; esac
   done
-  [ -n "$sidx" ] || continue
+  if [ -z "$sidx" ]; then   # the format line: total duration in seconds
+    for f in "${kv[@]}"; do case "$f" in duration=[0-9]*) SRCDUR="${f#duration=}";; esac; done
+    continue
+  fi
   [[ "$sid" =~ ^0x[0-9A-Fa-f]+$|^[0-9]+$ ]] && IDMAP[$((sid))]="$sidx"
   # Matroska (the pipe) can't carry data streams or unknown codecs: leave those out
   case "$stype:$scod" in data:*|attachment:*|*:unknown|*:bin_data) continue ;; esac
   KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="$scod"; SLANG[$nkeep]="$slang"; STITLE[$nkeep]="$stitle"; nkeep=$((nkeep+1))
-done < <(LD_LIBRARY_PATH="$JFLIB" timeout 10 "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
+done < <(LD_LIBRARY_PATH="$JFLIB" timeout 10 "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
 
 # Plex sometimes names streams by container ID ("0:#0x01", "-codec:#0x02") instead of index:
 # translate every #0xNN to the stream's index.
@@ -182,6 +185,11 @@ for ((k=0; k<nkeep; k++)); do
   [ -n "${SLANG[$k]}" ] && s1+=("-metadata:s:$k" "language=${SLANG[$k]}")
   [ -n "${STITLE[$k]}" ] && s1+=("-metadata:s:$k" "title=${STITLE[$k]}")
 done
+# A pipe has no duration, and Plex then reports every transcode as 2:00:00 long. A DURATION tag
+# makes the Matroska muxer write the real duration into the header, even when writing to a FIFO.
+if [ -n "$SRCDUR" ]; then
+  s1+=(-metadata:s:0 "DURATION=$(awk -v d="$SRCDUR" 'BEGIN{h=int(d/3600); m=int((d-h*3600)/60); printf "%02d:%02d:%012.9f", h, m, d-h*3600-m*60}')")
+fi
 for ((k=0; k<nkeep; k++)); do [ "${SCODEC[$k]}" = "mov_text" ] && s1+=("-c:$k" srt); done
 s1+=("-filter:$NV" "$VF"
      "-c:$NV" h264_rkmpp "-b:$NV" "${AVGK}k" "-maxrate:$NV" "${MAXK}k" "-bufsize:$NV" "$BUFSIZE"
