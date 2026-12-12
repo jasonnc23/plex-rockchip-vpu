@@ -76,7 +76,7 @@ while IFS= read -r line; do
   # Matroska (the pipe) can't carry data streams or unknown codecs: leave those out
   case "$stype:$scod" in data:*|attachment:*|*:unknown|*:bin_data) continue ;; esac
   CAND+=("$sidx"); PCOD[$sidx]="$scod"; PLANG[$sidx]="$slang"; PTITLE[$sidx]="$stitle"
-done < <(timeout 10 "${JFRUN[@]}" "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
+done < <([ -z "$LIVE" ] && timeout 10 "${JFRUN[@]}" "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
 
 # Plex sometimes names streams by container ID ("0:#0x01", "-codec:#0x02") instead of index:
 # translate every #0xNN to the stream's index.
@@ -102,8 +102,9 @@ if [ -n "$LIVE" ]; then
     while [[ "$rest" =~ \[0:([0-9]+)\](.*)$ ]]; do USED[${BASH_REMATCH[1]}]=1; rest="${BASH_REMATCH[2]}"; done
   done
 fi
+# (Live input isn't probed: opening a live stream twice costs seconds Plex doesn't wait for.)
+[ -n "$LIVE" ] && CAND=($(printf '%s\n' "${!USED[@]}" | sort -n))
 for sidx in "${CAND[@]}"; do
-  [ -n "$LIVE" ] && [ -z "${USED[$sidx]}" ] && continue
   KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="${PCOD[$sidx]}"; SLANG[$nkeep]="${PLANG[$sidx]}"; STITLE[$nkeep]="${PTITLE[$sidx]}"; nkeep=$((nkeep+1))
 done
 
@@ -203,7 +204,11 @@ for ((i=0; i<in_idx; i++)); do [ "${args[i]}" = "-live_start_index" ] && s1+=(-l
 # input stream -> pipe stream index (identity if the probe failed)
 newi() { if [ "$nkeep" -gt 0 ]; then echo "${NEWIDX[$1]}"; else echo "$1"; fi; }
 NV=$(newi "$VSTREAM"); [ -n "$NV" ] || passthrough "video stream not kept"
-s1+=(-analyzeduration 20000000 -probesize 20000000 -i "$INPUT" -copyts -start_at_zero)
+if [ -n "$LIVE" ]; then
+  s1+=(-analyzeduration 1000000 -fflags nobuffer -i "$INPUT" -copyts -start_at_zero)
+else
+  s1+=(-analyzeduration 20000000 -probesize 20000000 -i "$INPUT" -copyts -start_at_zero)
+fi
 if [ "$nkeep" -gt 0 ]; then
   for k in "${KEEP[@]}"; do s1+=(-map "0:$k"); done
 else
@@ -300,7 +305,7 @@ rm -f "$FIFO"; mkfifo "$FIFO" || passthrough "mkfifo failed"
 "${s1[@]}" </dev/null >/dev/null 2> >(grep -v -e "Broken pipe" -e "Error muxing a packet" -e "Last message repeated" >> "$LOG") &
 S1PID=$!
 # If stage 1 dies straight away (device busy, unsupported input...), use the original transcoder instead.
-sleep 1
+if [ -n "$LIVE" ]; then sleep 0.3; else sleep 1; fi
 if ! kill -0 "$S1PID" 2>/dev/null; then rm -f "$FIFO"; passthrough "stage 1 exited early (see errors above)"; fi
 # When stage 1 ends, make sure stage 2 sees EOF even if stage 1 never opened the FIFO, then remove it.
 ( while kill -0 "$S1PID" 2>/dev/null; do sleep 2; done
