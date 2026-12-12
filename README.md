@@ -34,33 +34,65 @@ No binaries are shipped here. The installer copies jellyfin-ffmpeg out of the of
 
 - arm64 Rockchip host with the BSP kernel: `/dev/mpp_service`, `/dev/rga`, `/dev/dma_heap`, `/dev/dri` must exist
 - Docker, and Plex running as `linuxserver/plex` (the `/custom-cont-init.d` hook is a linuxserver feature)
-- Plex Pass should not be needed for this: Plex's software transcoding is free, and the wrapper takes over those software transcodes rather than using Plex's hardware option. (Plex's own rules for remote streaming still apply.) Not yet confirmed on a server without Plex Pass.
+- Plex Pass should not be needed for this: Plex's software transcoding is free, and the wrapper takes over those software transcodes rather than using Plex's hardware option. (Plex's own rules for remote streaming still apply.) Tested only on a server with Plex Pass so far.
 
 ## Install
 
-On the Docker host, as root:
+### 1. Get a root shell on the NAS
+
+On UGREEN UGOS Pro: **Control Panel > Terminal**, tick **Enable SSH** (port 22). Other NAS systems have a similar switch.
+
+From a computer on the same network:
 
 ```sh
-git clone https://github.com/jasonnc23/plex-rockchip-vpu.git
-cd plex-rockchip-vpu
-sudo PLEX_CONFIG=/path/to/plex/config ./install.sh
+ssh <admin-user>@<nas-ip>     # your NAS admin account; the username is case-sensitive
+sudo -i                       # become root (asks for the same password again)
 ```
 
-`PLEX_CONFIG` is the host folder you mount at `/config` in the Plex container. The installer:
+UGOS doesn't allow logging in as `root` directly. A `Could not chdir to home directory` warning on login is harmless. If you get `Permission denied`, check the account is an administrator and the username's capitalisation matches Control Panel > Users.
+
+### 2. Find your Plex config folder and compose file
+
+```sh
+docker inspect plex --format '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Source}}{{end}}{{end}}'
+docker inspect plex --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}'
+```
+
+The first line is your config folder (use it as `PLEX_CONFIG` below), the second is the folder holding your `docker-compose.yaml`. Change `plex` if your container has another name.
+
+### 3. Download and run the installer
+
+`git` usually isn't installed on NAS systems, so download the archive:
+
+```sh
+cd /tmp
+curl -L https://github.com/jasonnc23/plex-rockchip-vpu/archive/refs/heads/main.tar.gz | tar xz
+cd plex-rockchip-vpu-main
+PLEX_CONFIG=/path/to/plex/config ./install.sh
+```
+
+The installer:
 
 - checks the Rockchip devices exist
 - pulls `jellyfin/jellyfin:latest` and copies its ffmpeg (plus the libraries it needs) to `$PLEX_CONFIG/jellyfin-ffmpeg`
 - installs `$PLEX_CONFIG/custom-cont-init.d/50-plex-vpu.sh` and `$PLEX_CONFIG/plex-vpu/transcoder-wrapper.sh`
 - prints the compose lines to add, with your host's `video`/`render` group IDs filled in
 
-It does not touch your compose file. Add the lines it prints (or compare with [`docker-compose.example.yml`](docker-compose.example.yml)), then:
+### 4. Add the compose lines and recreate the container
+
+The installer does not touch your compose file. Open it in an editor (`nano` or `vi`, in the folder from step 2), add the lines it printed (compare with [`docker-compose.example.yml`](docker-compose.example.yml)), save, then:
 
 ```sh
+cd /path/to/compose/folder
 docker compose up -d --force-recreate
 docker logs plex 2>&1 | grep plex-vpu      # expect: [plex-vpu] stub installed
 ```
 
-Play something with a low quality setting on a client (for example 720p 2 Mbps) and check the log:
+On UGOS you can also paste the edited compose into Docker > Project in the web UI, if your version has an Edit button there.
+
+### 5. Check it works
+
+Play something with a low quality setting on a client (for example 720p 2 Mbps) and watch the log:
 
 ```sh
 tail -f /path/to/plex/config/plex-vpu/plex-vpu.log
