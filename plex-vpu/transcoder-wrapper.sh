@@ -16,6 +16,14 @@
 ORIG="${PLEX_VPU_ORIG:-/usr/lib/plexmediaserver/Plex Transcoder.orig}"
 JF="${PLEX_VPU_FFMPEG:-/opt/jellyfin-ffmpeg/ffmpeg}"
 JFLIB="${JF%/*}/lib:${JF%/*}/syslib"
+# A copy taken from the Jellyfin image bundles its own glibc and loader (syslib/ld.so): start ffmpeg
+# through that loader so it never mixes with an older system glibc (e.g. plexinc/pms-docker).
+# Older copies and distro packages have no ld.so and use LD_LIBRARY_PATH as before.
+if [ -x "${JF%/*}/syslib/ld.so" ]; then
+  JFRUN=("${JF%/*}/syslib/ld.so" --library-path "$JFLIB")
+else
+  JFRUN=(env "LD_LIBRARY_PATH=$JFLIB")
+fi
 DIR="${PLEX_VPU_DIR:-/config/plex-vpu}"
 LOG="$DIR/plex-vpu.log"
 
@@ -63,7 +71,7 @@ while IFS= read -r line; do
   # Matroska (the pipe) can't carry data streams or unknown codecs: leave those out
   case "$stype:$scod" in data:*|attachment:*|*:unknown|*:bin_data) continue ;; esac
   KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="$scod"; SLANG[$nkeep]="$slang"; STITLE[$nkeep]="$stitle"; nkeep=$((nkeep+1))
-done < <(LD_LIBRARY_PATH="$JFLIB" timeout 10 "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
+done < <(timeout 10 "${JFRUN[@]}" "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
 
 # Plex sometimes names streams by container ID ("0:#0x01", "-codec:#0x02") instead of index:
 # translate every #0xNN to the stream's index.
@@ -145,7 +153,7 @@ BUFSIZE="${BUFSIZE:-$((MAXK*2))k}"
 HDR=""
 JFPROBE="${JF%/*}/ffprobe"
 if [ -x "$JFPROBE" ] && [ -z "$PLEX_VPU_DRYRUN" ]; then
-  PROBE=$(LD_LIBRARY_PATH="$JFLIB" timeout 10 "$JFPROBE" -v error -select_streams "$VSTREAM" \
+  PROBE=$(timeout 10 "${JFRUN[@]}" "$JFPROBE" -v error -select_streams "$VSTREAM" \
     -show_entries stream=color_transfer:stream_side_data=dv_profile,dv_bl_signal_compatibility_id \
     -of default=nw=1 "$INPUT" 2>/dev/null)
   case "$PROBE" in *smpte2084*|*arib-std-b67*) HDR=1 ;; esac
@@ -163,7 +171,7 @@ if [ -n "$HDR" ]; then
   VF="$VF,hwdownload,format=nv12,format=p010le,tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=nv12"
 fi
 
-s1=("$JF" -hide_banner -nostdin -loglevel error
+s1=("${JFRUN[@]}" "$JF" -hide_banner -nostdin -loglevel error
     -hwaccel rkmpp -hwaccel_output_format drm_prime)
 [ -n "$SS" ] && s1+=(-ss "$SS")
 for a in -noaccurate_seek; do printf '%s\n' "${args[@]:0:in_idx}" | grep -qx -- "$a" && s1+=("$a"); done
@@ -253,7 +261,7 @@ log "hw${HDR:+ (HDR tone-mapped)}: ${W:-src}x${H:-src} ${AVGK}k/${MAXK}k gop=$GO
 log "s1: $(printf '%q ' "${s1[@]}")"
 log "s2: $(printf '%q ' "${s2[@]}")"
 rm -f "$FIFO"; mkfifo "$FIFO" || passthrough "mkfifo failed"
-LD_LIBRARY_PATH="$JFLIB" "${s1[@]}" </dev/null >/dev/null 2> >(grep -v -e "Broken pipe" -e "Error muxing a packet" -e "Last message repeated" >> "$LOG") &
+"${s1[@]}" </dev/null >/dev/null 2> >(grep -v -e "Broken pipe" -e "Error muxing a packet" -e "Last message repeated" >> "$LOG") &
 S1PID=$!
 # If stage 1 dies straight away (device busy, unsupported input...), use the original transcoder instead.
 sleep 1
