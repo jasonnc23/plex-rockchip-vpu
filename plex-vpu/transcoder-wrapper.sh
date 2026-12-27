@@ -1,5 +1,5 @@
 #!/bin/bash
-# plex-vpu transcoder wrapper v12
+# plex-vpu transcoder wrapper v13
 # Lives in the plex-vpu folder (/config/plex-vpu in Docker); the stub installed as "Plex Transcoder" execs it.
 #
 # For plain software video transcodes (libx264 + scale/format only), it splits the job in two:
@@ -59,24 +59,34 @@ LIVE=""; case "$INPUT" in http://*|https://*) LIVE=1 ;; esac
 
 # Probe the input's streams once: index, container ID, type, codec.
 declare -A IDMAP=() NEWIDX=() SCODEC=() SLANG=() STITLE=() SEEN=() PCOD=() PLANG=() PTITLE=()
-KEEP=(); CAND=(); nkeep=0; SRCDUR=""
+KEEP=(); CAND=(); nkeep=0; SRCDUR=""; STRDUR=""
 while IFS= read -r line; do
-  sidx=""; sid=""; stype=""; scod=""; slang=""; stitle=""
+  sidx=""; sid=""; stype=""; scod=""; slang=""; stitle=""; sdur=""
   IFS=$'\x1f' read -r -a kv <<< "$line"
   for f in "${kv[@]}"; do
-    case "$f" in index=*) sidx="${f#index=}";; id=*) sid="${f#id=}";; codec_type=*) stype="${f#codec_type=}";; codec_name=*) scod="${f#codec_name=}";; tag:language=*) slang="${f#tag:language=}";; tag:title=*) stitle="${f#tag:title=}";; esac
+    case "$f" in index=*) sidx="${f#index=}";; id=*) sid="${f#id=}";; codec_type=*) stype="${f#codec_type=}";; codec_name=*) scod="${f#codec_name=}";; tag:language=*) slang="${f#tag:language=}";; tag:title=*) stitle="${f#tag:title=}";; duration=[0-9]*) sdur="${f#duration=}";; tag:DURATION=[0-9]*:*) sdur="${f#tag:DURATION=}";; esac
   done
   if [ -z "$sidx" ]; then   # the format line: total duration in seconds
     for f in "${kv[@]}"; do case "$f" in duration=[0-9]*) SRCDUR="${f#duration=}";; esac; done
     continue
   fi
+  # longest stream length, for files whose container doesn't state one
+  [ -n "$sdur" ] && STRDUR=$(awk -v a="${STRDUR:-0}" -v b="$sdur" 'BEGIN{n=split(b,t,":"); if(n==3)b=t[1]*3600+t[2]*60+t[3]; printf "%.6f", (b+0>a+0)?b:a}')
   # MPEG-TS and HLS inputs list every stream twice (once more under its program): count it once
   [ -n "${SEEN[$sidx]}" ] && continue; SEEN[$sidx]=1
   [[ "$sid" =~ ^0x[0-9A-Fa-f]+$|^[0-9]+$ ]] && IDMAP[$((sid))]="$sidx"
   # Matroska (the pipe) can't carry data streams or unknown codecs: leave those out
   case "$stype:$scod" in data:*|attachment:*|*:unknown|*:bin_data) continue ;; esac
   CAND+=("$sidx"); PCOD[$sidx]="$scod"; PLANG[$sidx]="$slang"; PTITLE[$sidx]="$stitle"
-done < <([ -z "$LIVE" ] && timeout 10 "${JFRUN[@]}" "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name:stream_tags=language,title:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
+done < <([ -z "$LIVE" ] && timeout 20 "${JFRUN[@]}" "${JF%/*}/ffprobe" -v error -show_entries stream=index,id,codec_type,codec_name,duration:stream_tags=language,title,DURATION:format=duration -of "compact=p=0:e=none:s=$(printf '\037')" "$INPUT" 2>/dev/null)
+
+# No length in the container header: use the longest stream, then the last packet's timestamp.
+# Without one, Plex shows the transcode as 2:00:00 long.
+if [ -z "$LIVE" ] && [ -z "$SRCDUR" ]; then
+  SRCDUR="$STRDUR"
+  [ -n "$SRCDUR" ] || SRCDUR=$(timeout 20 "${JFRUN[@]}" "${JF%/*}/ffprobe" -v error -read_intervals '999999%' -show_entries packet=pts_time -of csv=p=0 "$INPUT" 2>/dev/null | awk -F, '$1+0>m{m=$1+0} END{if(m>0)printf "%.6f", m}')
+  log "container has no readable length; using ${SRCDUR:-none (Plex will show 2:00:00)}"
+fi
 
 # Plex sometimes names streams by container ID ("0:#0x01", "-codec:#0x02") instead of index:
 # translate every #0xNN to the stream's index.
@@ -92,18 +102,29 @@ if printf '%s\n' "${args[@]}" | grep -q '#0x'; then
   done
 fi
 
-# Streams to carry through the pipe. Live TV: only the ones Plex uses (a live source can hold several
-# video renditions or streams that never get packets, and the muxer would wait for them forever).
-declare -A USED=()
+# Streams to carry through the pipe: only the ones Plex uses. A live source can hold streams that never
+# get packets, and unused PGS subtitles in a file make stage 2 read up to 20 s of video before it opens
+# the pipe (it waits for a first subtitle), so Plex learns the length late and playback starts late.
+declare -A USED=(); usedok=1
+for ((i=in_idx+2; i<n; i++)); do
+  if [ "${args[i]}" = "-map" ]; then
+    if [[ "${args[i+1]}" =~ ^0:([0-9]+)\??$ ]]; then USED[${BASH_REMATCH[1]}]=1
+    elif [[ "${args[i+1]}" != \[*\] ]]; then usedok=""; fi   # a map we can't read: keep every stream
+  fi
+  rest="${args[i]}"
+  while [[ "$rest" =~ \[0:([0-9]+)\](.*)$ ]]; do USED[${BASH_REMATCH[1]}]=1; rest="${BASH_REMATCH[2]}"; done
+  # filter inputs we can't read as [0:N], such as [0:s:0]
+  [ "${args[i]}" = "-filter_complex" ] && [[ "$(sed -E 's/\[0:[0-9]+\]//g' <<< "${args[i+1]}")" == *"[0:"* ]] && usedok=""
+done
 if [ -n "$LIVE" ]; then
-  for ((i=in_idx+2; i<n; i++)); do
-    [ "${args[i]}" = "-map" ] && [[ "${args[i+1]}" =~ ^0:([0-9]+) ]] && USED[${BASH_REMATCH[1]}]=1
-    rest="${args[i]}"
-    while [[ "$rest" =~ \[0:([0-9]+)\](.*)$ ]]; do USED[${BASH_REMATCH[1]}]=1; rest="${BASH_REMATCH[2]}"; done
-  done
+  # (Live input isn't probed: opening a live stream twice costs seconds Plex doesn't wait for.)
+  CAND=($(printf '%s\n' "${!USED[@]}" | sort -n))
+elif [ -n "$usedok" ] && [ "${#USED[@]}" -gt 0 ]; then
+  all=("${CAND[@]}"); CAND=()
+  for sidx in "${all[@]}"; do [ -n "${USED[$sidx]}" ] && CAND+=("$sidx"); done
+else
+  usedok=""
 fi
-# (Live input isn't probed: opening a live stream twice costs seconds Plex doesn't wait for.)
-[ -n "$LIVE" ] && CAND=($(printf '%s\n' "${!USED[@]}" | sort -n))
 for sidx in "${CAND[@]}"; do
   KEEP+=("$sidx"); NEWIDX[$sidx]=$nkeep; SCODEC[$nkeep]="${PCOD[$sidx]}"; SLANG[$nkeep]="${PLANG[$sidx]}"; STITLE[$nkeep]="${PTITLE[$sidx]}"; nkeep=$((nkeep+1))
 done
@@ -240,6 +261,7 @@ s1+=(
 # ---- stage 2: Plex's transcoder, input = FIFO, video = copy -------------------------------
 s2=()
 skip_next=0
+BMPSUB=""; [ -z "$LIVE" ] && case " ${SCODEC[*]} " in *" hdmv_pgs_subtitle "*|*" dvd_subtitle "*|*" dvb_subtitle "*) BMPSUB=1 ;; esac
 MP4OUT=""
 for ((i=in_idx+2; i<n; i++)); do
   case "${args[i]}:${args[i+1]}" in -f:dash|-f:mp4|-f:mov|-segment_format:mp4|-hls_segment_type:fmp4) MP4OUT=1 ;; esac
@@ -251,13 +273,15 @@ for ((i=0; i<n; i++)); do
     # input-side per-stream options (-codec:N ...) refer to input stream N
     if [[ "$a" =~ ^(-[a-z_]+):([0-9]+)$ ]] && [ "$nkeep" -gt 0 ] && [ "${BASH_REMATCH[2]}" != "$VSTREAM" ]; then
       ni="${NEWIDX[${BASH_REMATCH[2]}]}"
-      if [ -z "$ni" ]; then [ -n "$LIVE" ] && { i=$((i+1)); continue; }; passthrough "input option for dropped stream: $a"; fi
+      if [ -z "$ni" ]; then [ -n "$LIVE$usedok" ] && { i=$((i+1)); continue; }; passthrough "input option for dropped stream: $a"; fi
       s2+=("${BASH_REMATCH[1]}:$ni" "${args[i+1]}"); i=$((i+1)); continue
     fi
     case "$a" in
       -ss) i=$((i+1)); continue ;;          # seek already done in stage 1
       "-codec:$VSTREAM"|"-c:$VSTREAM"|-codec:v|-c:v) i=$((i+1)); continue ;;  # video is now H.264, not the source codec
       -noaccurate_seek|-accurate_seek) continue ;;
+      # a carried bitmap subtitle can take minutes to show its first picture: don't wait 20 s for it
+      -analyzeduration) [ -n "$BMPSUB" ] && { s2+=(-analyzeduration 3000000); i=$((i+1)); continue; } ;;
       -live_start_index) i=$((i+1)); continue ;;   # stage 1 reads the HLS now, stage 2 reads the pipe
     esac
     s2+=("$a"); continue
